@@ -53,7 +53,14 @@ jobs:
             -H "anthropic-version: 2023-06-01" \
             -d @req.json > res.json
 
-          jq -r '.content[0].text' res.json > summary.md
+          # text ブロックだけを連結して取り出す (thinking 等は除外)
+          jq -r '[.content[]? | select(.type == "text") | .text] | join("\n")' res.json > summary.md
+
+          if [ ! -s summary.md ]; then
+            echo "::error::モデルのレスポンスから要約テキストを取得できませんでした"
+            cat res.json
+            exit 1
+          fi
 
       - name: Post summary as PR comment
         env:
