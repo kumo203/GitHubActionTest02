@@ -1,0 +1,75 @@
+name: PR Summary (Claude)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  summarize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create PR diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git diff "$BASE_SHA...$HEAD_SHA" > full_diff.txt
+          # トークン超過を避けるため先頭 200KB に制限
+          head -c 200000 full_diff.txt > diff.txt
+          if [ "$(wc -c < full_diff.txt)" -gt 200000 ]; then
+            printf '\n\n(差分が大きいため先頭 200KB のみ送信)\n' >> diff.txt
+          fi
+
+      - name: Call model (Claude)
+        env:
+          ENDPOINT: ${{ secrets.FOUNDRY_ENDPOINT }}
+          API_KEY: ${{ secrets.FOUNDRY_API_KEY }}
+          DEPLOYMENT: ${{ secrets.FOUNDRY_DEPLOYMENT }}
+        run: |
+          # Foundry プロジェクトのエンドポイント (…/api/projects/<name>) が
+          # 指定された場合は、リソースのエンドポイントに戻す。末尾の / も除去。
+          BASE_URL="$(printf '%s' "$ENDPOINT" | sed -E 's#/api/projects/.*$##; s#/+$##')"
+
+          jq -n --arg model "$DEPLOYMENT" --rawfile diff diff.txt '{
+            model: $model,
+            max_tokens: 2000,
+            system: "あなたはコードレビュアーです。PR差分を日本語で簡潔に要約してください。",
+            messages: [
+              {role: "user", content: ("次のPR差分を、変更の目的・主な変更点・注意点に分けて要約してください。\n\n" + $diff)}
+            ]
+          }' > req.json
+
+          curl -sS --fail-with-body "$BASE_URL/anthropic/v1/messages" \
+            -H "Content-Type: application/json" \
+            -H "x-api-key: $API_KEY" \
+            -H "anthropic-version: 2023-06-01" \
+            -d @req.json > res.json
+
+          # text ブロックだけを連結して取り出す (thinking 等は除外)
+          jq -r '[.content[]? | select(.type == "text") | .text] | join("\n")' res.json > summary.md
+
+          if [ ! -s summary.md ]; then
+            echo "::error::モデルのレスポンスから要約テキストを取得できませんでした"
+            cat res.json
+            exit 1
+          fi
+
+      - name: Post summary as PR comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          {
+            echo "## 🤖 PR要約 (Claude)"
+            echo
+            cat summary.md
+          } > comment.md
+          gh pr comment "$PR_NUMBER" --body-file comment.md
