@@ -1,4 +1,4 @@
-name: PR Summary (Claude)
+name: PR Summary (GPT)
 
 on:
   pull_request:
@@ -22,42 +22,43 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           git diff "$BASE_SHA...$HEAD_SHA" > full_diff.txt
-          # トークン超過を避けるため先頭 200KB に制限
+          # Limit to the first 200KB to avoid exceeding the token limit
           head -c 200000 full_diff.txt > diff.txt
           if [ "$(wc -c < full_diff.txt)" -gt 200000 ]; then
-            printf '\n\n(差分が大きいため先頭 200KB のみ送信)\n' >> diff.txt
+            printf '\n\n(Diff is large; only the first 200KB was sent)\n' >> diff.txt
           fi
 
-      - name: Call model (Claude)
+      - name: Call model (GPT via APIM)
         env:
-          ENDPOINT: ${{ secrets.FOUNDRY_ENDPOINT }}
-          API_KEY: ${{ secrets.FOUNDRY_API_KEY }}
+          # APIM gateway URL, e.g. https://ai-prj-sample-3d5e3e5c-apim.azure-api.net
+          APIM_ENDPOINT: ${{ secrets.APIM_ENDPOINT }}
+          # APIM subscription key (sent in the api-key header)
+          APIM_SUBSCRIPTION_KEY: ${{ secrets.APIM_SUBSCRIPTION_KEY }}
+          # Deployment name, e.g. gpt-6-luna
           DEPLOYMENT: ${{ secrets.FOUNDRY_DEPLOYMENT }}
         run: |
-          # Foundry プロジェクトのエンドポイント (…/api/projects/<name>) が
-          # 指定された場合は、リソースのエンドポイントに戻す。末尾の / も除去。
-          BASE_URL="$(printf '%s' "$ENDPOINT" | sed -E 's#/api/projects/.*$##; s#/+$##')"
+          # Strip any trailing slash from the gateway URL
+          BASE_URL="$(printf '%s' "$APIM_ENDPOINT" | sed -E 's#/+$##')"
 
           jq -n --arg model "$DEPLOYMENT" --rawfile diff diff.txt '{
             model: $model,
-            max_tokens: 2000,
-            system: "あなたはコードレビュアーです。PR差分を日本語で簡潔に要約してください。",
+            max_completion_tokens: 2000,
             messages: [
-              {role: "user", content: ("次のPR差分を、変更の目的・主な変更点・注意点に分けて要約してください。\n\n" + $diff)}
+              {role: "system", content: "You are a code reviewer. Summarize the PR diff concisely in English."},
+              {role: "user", content: ("Summarize the following PR diff, divided into purpose of the change, key changes, and points to note.\n\n" + $diff)}
             ]
           }' > req.json
 
-          curl -sS --fail-with-body "$BASE_URL/anthropic/v1/messages" \
+          # APIM API "azure-openai" -> Foundry /openai/v1/chat/completions
+          curl -sS --fail-with-body "$BASE_URL/openai/v1/chat/completions" \
             -H "Content-Type: application/json" \
-            -H "x-api-key: $API_KEY" \
-            -H "anthropic-version: 2023-06-01" \
+            -H "api-key: $APIM_SUBSCRIPTION_KEY" \
             -d @req.json > res.json
 
-          # text ブロックだけを連結して取り出す (thinking 等は除外)
-          jq -r '[.content[]? | select(.type == "text") | .text] | join("\n")' res.json > summary.md
+          jq -r '.choices[0].message.content // empty' res.json > summary.md
 
           if [ ! -s summary.md ]; then
-            echo "::error::モデルのレスポンスから要約テキストを取得できませんでした"
+            echo "::error::Could not extract summary text from the model response"
             cat res.json
             exit 1
           fi
@@ -68,7 +69,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           {
-            echo "## 🤖 PR要約 (Claude)"
+            echo "## 🤖 PR Summary (GPT)"
             echo
             cat summary.md
           } > comment.md
